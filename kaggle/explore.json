@@ -1,0 +1,4 @@
+{"id": "quoocnhaan/drone-explore", "title": "drone-explore", "code_file": "explore_data.py", "language": "python",
+ "kernel_type": "script", "is_private": true, "enable_gpu": false, "enable_tpu": false, "enable_internet": false,
+ "keywords": [], "dataset_sources": ["bulentsiyah/semantic-drone-dataset"], "kernel_sources": [],
+ "competition_sources": [], "model_sources": []}

@@ -1,0 +1,4 @@
+{"id": "quoocnhaan/drone-process-data", "title": "drone-process-data", "code_file": "process_data.py", "language": "python",
+ "kernel_type": "script", "is_private": true, "enable_gpu": false, "enable_tpu": false, "enable_internet": true,
+ "keywords": [], "dataset_sources": ["bulentsiyah/semantic-drone-dataset", "quoocnhaan/helmet-keys"], "kernel_sources": [],
+ "competition_sources": [], "model_sources": []}

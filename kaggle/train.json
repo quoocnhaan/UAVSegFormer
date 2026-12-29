@@ -1,0 +1,4 @@
+{"id": "quoocnhaan/drone-seg-train", "title": "drone-seg-train", "code_file": "train_seg.py", "language": "python",
+ "kernel_type": "script", "is_private": true, "enable_gpu": true, "enable_tpu": false, "enable_internet": true,
+ "keywords": [], "dataset_sources": ["quoocnhaan/helmet-keys"], "kernel_sources": [],
+ "competition_sources": [], "model_sources": [], "machine_shape": "NvidiaTeslaT4"}

@@ -1,0 +1,11 @@
+# Versions used for this work; newer ones are likely fine. Install the PyTorch build for your GPU first
+# (https://pytorch.org/get-started/locally/).
+torch>=2.16
+transformers>=5.27
+huggingface_hub>=2.8
+wandb>=0.32
+numpy>=2.5
+pillow>=13.0
+opencv-python>=5.1     # group_places.py only
+networkx>=3.7          # make_split.py, group_places.py
+matplotlib>=3.11       # plots
