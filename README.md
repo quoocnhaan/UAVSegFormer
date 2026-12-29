@@ -64,9 +64,21 @@ cd UAVSegFormer
 pip install -r requirements.txt      # install the PyTorch build for your GPU first
 ```
 
+## Download the weights
+
+The released model (`best.pt`, 256 MB) is on Hugging Face:
+[quoocnhaan/UAVSegFormer](https://huggingface.co/quoocnhaan/UAVSegFormer). No account is needed. The weights are
+for non-commercial use only (see [License](#license)).
+
+```bash
+hf download quoocnhaan/UAVSegFormer best.pt --local-dir .
+```
+
 ## Usage
 
 ### Inference
+
+Run this in the repository folder, after downloading `best.pt` as above:
 
 ```python
 import numpy as np, torch
@@ -74,7 +86,7 @@ from PIL import Image
 from transformers import SegformerConfig, SegformerForSemanticSegmentation
 from train_seg import MEAN, STD, predict_logits
 
-ck = torch.load("best.pt", map_location="cpu", weights_only=False)
+ck = torch.load("best.pt", map_location="cpu", weights_only=True)
 conf = SegformerConfig.from_pretrained(ck["cfg"]["model"], num_labels=len(ck["names"]))
 model = SegformerForSemanticSegmentation(conf).eval()
 model.load_state_dict(ck["model"])
