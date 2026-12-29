@@ -22,6 +22,27 @@ grass, roof, tree, water, person, car, bicycle, fence and more. It fine-tunes **
 [Semantic Drone Dataset](http://dronedataset.icg.tugraz.at), and is built for scene understanding in safe drone
 flight and landing.
 
+## Examples
+
+Free drone photos that the model never saw in training, each with its unedited prediction. They have no true labels,
+so there is no score for them.
+
+![Chapel roof, dry grass, road and a parked car, with the predicted classes](results/examples/chapel_car.jpg)
+<sub>Photo: [WPGT 20260825 Sabará Capela do Senhor Bom Jesus 024](https://commons.wikimedia.org/wiki/File:WPGT_20260825_Sabar%C3%A1_Capela_do_Senhor_Bom_Jesus_024.jpg)
+by Rkieferbaum, [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/), cropped and resized. This result image has the same licence.</sub>
+
+![Tiled roofs, trees and bare ground, with the predicted classes](results/examples/chapel_yard.jpg)
+<sub>Photo: [WPGT 20260825 Sabará Capela de Santana 008](https://commons.wikimedia.org/wiki/File:WPGT_20260825_Sabar%C3%A1_Capela_de_Santana_008.jpg)
+by Rkieferbaum, [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/), cropped and resized. This result image has the same licence.</sub>
+
+![People sitting on a paved plaza, with the predicted classes](results/examples/plaza_people.jpg)
+<sub>Photo: [Family in a plaza from above](https://commons.wikimedia.org/wiki/File:Family_in_a_plaza_from_above_(Unsplash).jpg) by Gabriel Garcia Marengo,
+[CC0 1.0](https://creativecommons.org/publicdomain/zero/1.0/), cropped and resized.</sub>
+
+These are the better results from five photos tried. Typical mistakes still show: `tree` and `vegetation` get mixed up,
+and the car at the top of the second photo is labelled `obstacle`. In a photo left out here, a grey shingle roof was
+labelled `paved-area`.
+
 ## Highlights
 
 - **Accurate on unseen places:** test mIoU 0.652 and 91.2% pixel accuracy, on places never seen in training.
@@ -147,7 +168,7 @@ UAVSegFormer/
 ├── split.csv          fixed train / val / test split by place
 ├── classes.csv        class ids, names, colours
 ├── kaggle/            Kaggle kernel settings
-└── results/           per-class tables, curves, histories
+└── results/           per-class tables, curves, histories, example predictions
 ```
 
 ## Limitations
@@ -183,6 +204,7 @@ UAVSegFormer/
 
 The code is released under the [MIT License](LICENSE).
 
+- **Example images:** the files in `results/examples/` keep the licences of their photos, given under each image.
 - **Data:** the Semantic Drone Dataset is for non-commercial use only, needs credit, and may not be
   redistributed, so this repository holds no dataset photos or labels: get them from the dataset's site.
 - **Weights:** the model starts from NVIDIA's SegFormer weights, released under the NVIDIA Source Code License
