@@ -1,7 +1,8 @@
-"""Step 2: fine-tune SegFormer on the drone photos (Kaggle GPU, or Colab when Kaggle's quota runs out).
+"""Fine-tune SegFormer on the Semantic Drone Dataset (locally, or on Kaggle/Colab GPUs).
 
-- Data: drone_1536.zip (1536x1024 photos, masks with class ids 0-23) and split.csv from the private HF
-  dataset quoocnhaan/drone-segmentation. Train on train, choose by val; test is never touched here.
+- Data: reads local data/drone_1536.zip or data/drone_3000.zip (or unzipped images/ + masks/) and
+  split.csv by default. Pass --data-dir PATH for another local folder, or --data-repo REPO
+  (env DATA_REPO) to download the dataset zip and split.csv from Hugging Face.
 - Model: SegFormer from ADE20K weights, new 24-class head, the whole network trained (body lr 6e-5,
   head 10x). Ids 0 (unlabeled) and 23 (conflicting) become 255: not trained, not scored, so mIoU is
   over the 22 other classes.
@@ -9,25 +10,27 @@
   pass; a number = sliding window of that size (3/4 stride, logits averaged), for photos too big for one pass.
 - One epoch = crops_per_photo random crops of every train photo. Val runs on whole photos.
 - batch 8 = accum passes of batch/accum crops (8 crops of 768 at once do not fit a 15 GB T4).
-- After every epoch: metrics to W&B project drone-segmentation, and best.pt (best val mIoU, weights only)
-  and last.pt (weights + optimizer, for resuming) to the private HF model repo quoocnhaan/drone-segformer,
-  folder RUN/. If RUN/last.pt is already there, training resumes from it.
+- W&B: logs to project drone-segmentation only if WANDB_API_KEY is set or --wandb is passed; otherwise
+  skipped quietly.
+- Checkpoints: saved locally to ck/RUN/ (best.pt, last.pt, history.json) and resumed from local last.pt.
+  Pass --model-repo REPO (env MODEL_REPO) with HF_TOKEN to also resume from and upload to a private
+  Hugging Face model repo.
 - Uses every GPU: with 2+ GPUs (Kaggle's T4 x2) the script restarts itself under torchrun (DDP). batch stays
   the global batch: each GPU runs micro-batches of batch/accum crops and accum/GPUs passes, so the math is the
   same as on one GPU. Val photos are split across GPUs and the counts summed. Only rank 0 logs and uploads.
-- Keys: HF_TOKEN and WANDB_API_KEY from the private Kaggle dataset quoocnhaan/helmet-keys (keys.env), the
-  environment, or a .env next to this script (Colab). Never printed.
+- Optional keys: HF_TOKEN and WANDB_API_KEY from /kaggle/input/**/keys.env, the environment, or a .env next
+  to this script. Never printed.
 
-Usage: python train_seg.py [RUN]     (Kaggle script kernels take no arguments: DEFAULT_RUN below)
-SMOKE=1: tiny local check (8 photos, small crops, 1 epoch, 3 steps, W&B offline, no HF upload).
+Usage: python train_seg.py [RUN] [--data-dir PATH] [--data-repo REPO] [--model-repo REPO] [--wandb]
+SMOKE=1: tiny local check (8 photos, small crops, 1 epoch, 3 steps, no HF upload).
 DDP_CPU=2: run 2 processes on CPU (gloo), to test the multi-GPU path on a machine without GPUs.
 """
+import argparse
 import contextlib
 import csv
 import datetime
 import io
 import json
-import math
 import os
 import random
 import subprocess
@@ -36,8 +39,7 @@ import time
 import zipfile
 from pathlib import Path
 
-DATASET_REPO = "quoocnhaan/drone-segmentation"
-MODEL_REPO = "quoocnhaan/drone-segformer"
+PUBLIC_MODEL_REPO = "quoocnhaan/UAVSegFormer"
 PROJECT = "drone-segmentation"
 DEFAULT_RUN = "final"
 IGNORE = 255
@@ -64,7 +66,8 @@ RUNS["B4_hires_wloss_mild"] = {**RUNS["B4_hires_wloss"], "weight_power": 0.25, "
 RUNS["final"] = {**RUNS["B4_hires_wloss_mild"], "final": True}
 
 KAGGLE = Path("/kaggle/working")
-HERE = KAGGLE if KAGGLE.exists() else Path(__file__).resolve().parent
+SCRIPT_DIR = Path(__file__).resolve().parent
+HERE = KAGGLE if KAGGLE.exists() else SCRIPT_DIR
 MEAN = (0.485, 0.456, 0.406)
 STD = (0.229, 0.224, 0.225)
 
@@ -97,25 +100,26 @@ def predict_logits(model, x, tile=None, use_amp=False):
     return acc / cnt
 
 
-def prune_repo(api):
+def prune_repo(api, model_repo):
     """Keep the model repo at its current files only. HF keeps every old version of every upload, and each
     epoch's last.pt is ~0.8 GB, so without this the free private storage (~100 GB) fills in about 3 runs and
     every later .pt upload is refused. Squashing the history alone frees nothing: the old LFS files must also
     be deleted for good."""
     try:
-        api.super_squash_history(repo_id=MODEL_REPO, commit_message="squash history: keep current files only")
-        cur = {f.lfs.sha256 for f in api.list_repo_tree(MODEL_REPO, recursive=True) if getattr(f, "lfs", None)}
-        old = [x for x in api.list_lfs_files(MODEL_REPO) if x.file_oid not in cur]
+        api.super_squash_history(repo_id=model_repo, commit_message="squash history: keep current files only")
+        cur = {f.lfs.sha256 for f in api.list_repo_tree(model_repo, recursive=True) if getattr(f, "lfs", None)}
+        old = [x for x in api.list_lfs_files(model_repo) if x.file_oid not in cur]
         if old:
-            api.permanently_delete_lfs_files(MODEL_REPO, old)
+            api.permanently_delete_lfs_files(model_repo, old)
     except Exception as e:  # cleanup must not kill a long run
         print(f"prune repo failed ({type(e).__name__}: {str(e)[-200:]})", flush=True)
 
 
 def load_keys():
+    """Load optional keys/config from Kaggle keys.env or a local .env without failing if missing."""
     keys = {}
-    candidates = [*sorted(Path("/kaggle/input").glob("**/keys.env")), Path(__file__).resolve().parent / ".env",
-                  Path(__file__).resolve().parent.parent / ".env"]
+    candidates = [*sorted(Path("/kaggle/input").glob("**/keys.env")), SCRIPT_DIR / ".env",
+                  SCRIPT_DIR.parent / ".env"]
     for env in candidates:
         if not env.exists():
             continue
@@ -124,59 +128,167 @@ def load_keys():
             if line and not line.startswith("#") and "=" in line:
                 k, v = line.split("=", 1)
                 keys.setdefault(k.strip(), v.split("#", 1)[0].strip().strip('"').strip("'"))
-    for std, alias in (("HF_TOKEN", "HUGGINGFACE_KEY"), ("WANDB_API_KEY", "WANDB_KEY")):
-        value = os.environ.get(std) or keys.get(std) or keys.get(alias)
-        if not value:
-            raise SystemExit(f"{std} not found (helmet-keys dataset, environment, or .env)")
-        os.environ[std] = value
+    for k, v in keys.items():
+        if v:
+            os.environ.setdefault(k, v)
+    for std, alias in (("HF_TOKEN", "HUGGINGFACE_KEY"), ("WANDB_API_KEY", "WANDB_KEY"),
+                       ("DATA_REPO", "DATASET_REPO")):
+        value = os.environ.get(std) or os.environ.get(alias) or keys.get(std) or keys.get(alias)
+        if value:
+            os.environ[std] = value
+
+
+def find_local_data(data_name, data_dir=None):
+    """Return ('zip', path) or ('dir', path) if local data exists, else None."""
+    roots = [Path(data_dir)] if data_dir else []
+    roots += [HERE / "data", SCRIPT_DIR / "data"]
+    seen = set()
+    for root in roots:
+        if root in seen:
+            continue
+        seen.add(root)
+        if root.is_file() and root.suffix.lower() == ".zip":
+            return ("zip", root)
+        z = root / f"{data_name}.zip"
+        if z.is_file():
+            return ("zip", z)
+        for d in (root / data_name, root):
+            if (d / "images").is_dir() and (d / "masks").is_dir():
+                return ("dir", d)
+    return None
+
+
+def resolve_data(data_name, data_dir, data_repo, token):
+    local = find_local_data(data_name, data_dir)
+    if local is not None:
+        return local
+    if data_repo:
+        from huggingface_hub import hf_hub_download
+        return ("zip", Path(hf_hub_download(data_repo, f"{data_name}.zip", repo_type="dataset",
+                                            token=token or False)))
+    raise SystemExit(
+        f"Dataset '{data_name}' not found locally (expected data/{data_name}.zip or data/{data_name}/images & masks). "
+        "Run process_data.py first, or pass --data-dir PATH / --data-repo REPO."
+    )
+
+
+def resolve_split(split_arg, data_dir, data_repo, token):
+    if split_arg:
+        p = Path(split_arg)
+        if not p.is_file():
+            raise SystemExit(f"split.csv not found at {p}")
+        return p
+    candidates = []
+    if data_dir:
+        d = Path(data_dir)
+        candidates.append((d.parent if d.is_file() else d) / "split.csv")
+    candidates += [SCRIPT_DIR / "split.csv", HERE / "split.csv", HERE / "data" / "split.csv",
+                   SCRIPT_DIR / "data" / "split.csv"]
+    for c in candidates:
+        if c.is_file():
+            return c
+    if data_repo:
+        from huggingface_hub import hf_hub_download
+        return Path(hf_hub_download(data_repo, "split.csv", repo_type="dataset", token=token or False))
+    raise SystemExit("split.csv not found locally. Pass --split PATH or --data-repo REPO.")
+
+
+def available_ids(source, data_name):
+    kind, path = source
+    if kind == "zip":
+        prefix = f"{data_name}/images/"
+        with zipfile.ZipFile(path) as z:
+            return {name[len(prefix):-4] for name in z.namelist()
+                    if name.startswith(prefix) and name.endswith(".jpg")}
+    return {p.stem for p in (path / "images").glob("*.jpg")}
+
+
+def load_images(source, data_name, ids, lut):
+    import numpy as np
+    from PIL import Image
+
+    kind, path = source
+    imgs, masks = [], []
+    if kind == "zip":
+        with zipfile.ZipFile(path) as z:
+            for i in ids:
+                imgs.append(np.array(Image.open(io.BytesIO(z.read(f"{data_name}/images/{i}.jpg"))).convert("RGB")))
+                masks.append(lut[np.array(Image.open(io.BytesIO(z.read(f"{data_name}/masks/{i}.png"))))])
+    else:
+        for i in ids:
+            imgs.append(np.array(Image.open(path / "images" / f"{i}.jpg").convert("RGB")))
+            masks.append(lut[np.array(Image.open(path / "masks" / f"{i}.png"))])
+    return imgs, masks
+
+
+def parse_args():
+    argv = [] if sys.argv[1:2] == ["-f"] else sys.argv[1:]
+    p = argparse.ArgumentParser(description="Fine-tune SegFormer on the Semantic Drone Dataset.")
+    p.add_argument("run", nargs="?", default=os.environ.get("RUN_NAME", DEFAULT_RUN), choices=list(RUNS),
+                   help=f"run config from RUNS (default: {DEFAULT_RUN})")
+    p.add_argument("--data-dir", default=os.environ.get("DATA_DIR"),
+                   help="local folder containing drone_1536.zip / drone_3000.zip or images/ + masks/")
+    p.add_argument("--split", default=os.environ.get("SPLIT_CSV"), help="path to split.csv")
+    p.add_argument("--data-repo", default=os.environ.get("DATA_REPO"),
+                   help="optional Hugging Face dataset repo for data zip and split.csv (env: DATA_REPO)")
+    p.add_argument("--model-repo", default=os.environ.get("MODEL_REPO"),
+                   help="optional private Hugging Face model repo for checkpoint upload/resume (env: MODEL_REPO)")
+    p.add_argument("--epochs", type=int, default=None, help="override number of epochs")
+    p.add_argument("--wandb", action="store_true", help="enable Weights & Biases logging")
+    return p.parse_args(argv), argv
 
 
 def main():
-    argv = [a for a in sys.argv[1:] if not a.startswith("-")]
-    run = argv[0] if argv else DEFAULT_RUN
+    load_keys()
+    opts, raw_argv = parse_args()
+    run = opts.run
     cfg = dict(RUNS[run])
+    if opts.epochs is not None:
+        cfg["epochs"] = opts.epochs
     smoke = os.environ.get("SMOKE") == "1"
     if smoke:
-        os.environ["WANDB_MODE"] = "offline"
-        cfg.update(crop=256, batch=4, accum=4, epochs=int(os.environ.get("SMOKE_EPOCHS", 1)), crops_per_photo=1, data="drone_1536",
-                   val_tile=cfg["val_tile"] and 768)
+        if os.environ.get("WANDB_API_KEY") or opts.wandb:
+            os.environ["WANDB_MODE"] = "offline"
+        cfg.update(crop=256, batch=4, accum=4, epochs=int(os.environ.get("SMOKE_EPOCHS", 1)), crops_per_photo=1,
+                   data="drone_1536", val_tile=cfg["val_tile"] and 768)
     os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
-    load_keys()
     child = "LOCAL_RANK" in os.environ
+    use_wandb = (bool(os.environ.get("WANDB_API_KEY")) or opts.wandb) and os.environ.get("WANDB_MODE") != "disabled"
     if not child and (KAGGLE.exists() or Path("/content").exists()):
-        subprocess.run([sys.executable, "-m", "pip", "install", "-q", "wandb", "huggingface_hub"], check=True)
+        pkgs = ["huggingface_hub"]
+        if use_wandb:
+            pkgs.append("wandb")
+        subprocess.run([sys.executable, "-m", "pip", "install", "-q", *pkgs], check=True)
     import torch
     n_proc = int(os.environ.get("DDP_CPU", "0")) or torch.cuda.device_count()
     if not child and n_proc > 1:
         # Download once here, so the processes don't race on the HF cache; they then find the files cached.
-        from huggingface_hub import hf_hub_download, snapshot_download
-        tok = os.environ["HF_TOKEN"]
-        if not (Path(__file__).resolve().parent / "data" / f"{cfg['data']}.zip").exists():
-            hf_hub_download(DATASET_REPO, f"{cfg['data']}.zip", repo_type="dataset", token=tok)
-        hf_hub_download(DATASET_REPO, "split.csv", repo_type="dataset", token=tok)
+        from huggingface_hub import snapshot_download
+        tok = os.environ.get("HF_TOKEN")
+        resolve_data(cfg["data"], opts.data_dir, opts.data_repo, tok)
+        resolve_split(opts.split, opts.data_dir, opts.data_repo, tok)
         snapshot_download(cfg["model"])
         print(f"starting {n_proc} processes (DDP)", flush=True)
         env = {**os.environ, "USE_LIBUV": "0"}
         r = subprocess.run([sys.executable, "-m", "torch.distributed.run", f"--nproc_per_node={n_proc}",
-                            "--standalone", str(Path(__file__).resolve()), run], env=env)
+                            "--standalone", str(Path(__file__).resolve()), *raw_argv], env=env)
         sys.exit(r.returncode)
-    train(run, cfg, smoke)
+    train(run, cfg, smoke, opts)
 
 
-def train(run, cfg, smoke):
+def train(run, cfg, smoke, opts):
     import cv2
     import numpy as np
     import torch
+    import torch.distributed as dist
     import torch.nn.functional as F
-    import wandb
-    from huggingface_hub import HfApi, hf_hub_download
-    from PIL import Image
     from transformers import SegformerForSemanticSegmentation
 
-    import torch.distributed as dist
+    token = os.environ.get("HF_TOKEN")
+    wandb_key = os.environ.get("WANDB_API_KEY")
+    use_wandb = (bool(wandb_key) or opts.wandb) and os.environ.get("WANDB_MODE") != "disabled"
+    use_hf_upload = bool(opts.model_repo and token) and not smoke
 
-    token = os.environ["HF_TOKEN"]
-    api = HfApi(token=token)
     ddp = "LOCAL_RANK" in os.environ
     rank, world, local = (int(os.environ["RANK"]), int(os.environ["WORLD_SIZE"]),
                           int(os.environ["LOCAL_RANK"])) if ddp else (0, 1, 0)
@@ -199,34 +311,30 @@ def train(run, cfg, smoke):
 
     # ---------- data ----------
     data = cfg["data"]
-    local_zip = Path(__file__).resolve().parent / "data" / f"{data}.zip"
-    zpath = local_zip if local_zip.exists() else hf_hub_download(DATASET_REPO, f"{data}.zip",
-                                                                 repo_type="dataset", token=token)
-    spath = hf_hub_download(DATASET_REPO, "split.csv", repo_type="dataset", token=token)
+    source = resolve_data(data, opts.data_dir, opts.data_repo, token)
+    spath = resolve_split(opts.split, opts.data_dir, opts.data_repo, token)
     split = {r["id"]: r["split"] for r in csv.DictReader(open(spath))}
+    present_ids = available_ids(source, data)
     lut = np.arange(256, dtype=np.uint8)
     for i in IGNORED_IDS:
         lut[i] = IGNORE
 
-    def load(ids):
-        imgs, masks = [], []
-        with zipfile.ZipFile(zpath) as z:
-            for i in ids:
-                imgs.append(np.array(Image.open(io.BytesIO(z.read(f"{data}/images/{i}.jpg"))).convert("RGB")))
-                masks.append(lut[np.array(Image.open(io.BytesIO(z.read(f"{data}/masks/{i}.png"))))])
-        return imgs, masks
-
-    train_ids = sorted(i for i, s in split.items() if s == "train")
-    val_ids = sorted(i for i, s in split.items() if s == "val")
+    train_ids = sorted(i for i, s in split.items() if s == "train" and i in present_ids)
+    val_ids = sorted(i for i, s in split.items() if s == "val" and i in present_ids)
     final = cfg.get("final", False)
     if final:  # train on train + val; the held-out set is test, scored once at the end
-        train_ids, val_ids = sorted(train_ids + val_ids), sorted(i for i, s in split.items() if s == "test")
+        train_ids = sorted(train_ids + val_ids)
+        val_ids = sorted(i for i, s in split.items() if s == "test" and i in present_ids)
     if smoke:
         train_ids, val_ids = train_ids[:8], val_ids[:4]
+    if not train_ids or not val_ids:
+        raise SystemExit(f"Need both train and val photos in {source[1]} matching {spath} "
+                         f"(found {len(train_ids)} train, {len(val_ids)} val).")
     t0 = time.time()
-    tr_img, tr_msk = load(train_ids)
-    va_img, va_msk = load(val_ids)
-    log(f"loaded {len(train_ids)} train / {len(val_ids)} val photos in {time.time() - t0:.0f}s", flush=True)
+    tr_img, tr_msk = load_images(source, data, train_ids, lut)
+    va_img, va_msk = load_images(source, data, val_ids, lut)
+    log(f"loaded {len(train_ids)} train / {len(val_ids)} val photos from {source[1]} in {time.time() - t0:.0f}s",
+        flush=True)
 
     mean = np.array(MEAN, np.float32) * 255
     std = np.array(STD, np.float32) * 255
@@ -303,6 +411,8 @@ def train(run, cfg, smoke):
     steps_per_epoch = len(loader) // accum  # optimizer steps
     if smoke:
         steps_per_epoch = min(steps_per_epoch, 3)
+    if steps_per_epoch < 1:
+        raise SystemExit(f"Not enough training batches ({len(loader)}) for accum={accum}; add more train photos.")
     total = steps_per_epoch * cfg["epochs"]
     warm = steps_per_epoch * cfg["warmup_epochs"]
 
@@ -315,27 +425,57 @@ def train(run, cfg, smoke):
     scaler = torch.amp.GradScaler("cuda", enabled=use_amp)
 
     # ---------- resume ----------
+    ckdir = HERE / "ck" / run
+    ckdir.mkdir(parents=True, exist_ok=True)
+    api = None
     start_epoch, best_miou, history = 0, -1.0, []
-    if not smoke:
-        api.create_repo(MODEL_REPO, private=True, exist_ok=True)
-        assert api.model_info(MODEL_REPO).private, "model repo must be private"
-        if f"{run}/last.pt" in set(api.list_repo_files(MODEL_REPO)):
-            ck = torch.load(hf_hub_download(MODEL_REPO, f"{run}/last.pt", token=token,
-                                            local_dir=HERE / "resume" / str(rank)), map_location="cpu", weights_only=False)
-            model.load_state_dict(ck["model"])  # before the DDP wrap, on every rank
-            opt.load_state_dict(ck["opt"])
-            scaler.load_state_dict(ck["scaler"])
-            start_epoch, best_miou, history = ck["epoch"], ck["best_miou"], ck["history"]
-            log(f"resuming from the uploaded last.pt after epoch {start_epoch}", flush=True)
-            del ck
+    resume_path, resume_src = None, None
+    if use_hf_upload:
+        from huggingface_hub import HfApi, hf_hub_download
+        api = HfApi(token=token)
+        if main_proc:
+            api.create_repo(opts.model_repo, private=True, exist_ok=True)
+        if ddp:
+            dist.barrier()
+        assert api.model_info(opts.model_repo).private, "model repo must be private"
+        if f"{run}/last.pt" in set(api.list_repo_files(opts.model_repo)):
+            resume_path = hf_hub_download(opts.model_repo, f"{run}/last.pt", token=token,
+                                          local_dir=HERE / "resume" / str(rank))
+            resume_src = f"uploaded {opts.model_repo}/{run}/last.pt"
+    elif not smoke:
+        if opts.model_repo and not token:
+            log(f"HF upload disabled (HF_TOKEN not set for {opts.model_repo}); saving locally to {ckdir}", flush=True)
+        else:
+            log(f"HF upload disabled (no --model-repo / MODEL_REPO set); saving locally to {ckdir}", flush=True)
+
+    if resume_path is None and not smoke and (ckdir / "last.pt").exists():
+        resume_path = ckdir / "last.pt"
+        resume_src = f"local {resume_path}"
+
+    if resume_path is not None:
+        ck = torch.load(resume_path, map_location="cpu", weights_only=False)
+        model.load_state_dict(ck["model"])  # before the DDP wrap, on every rank
+        opt.load_state_dict(ck["opt"])
+        scaler.load_state_dict(ck["scaler"])
+        start_epoch, best_miou, history = ck["epoch"], ck["best_miou"], ck["history"]
+        log(f"resuming from {resume_src} after epoch {start_epoch}", flush=True)
+        del ck
 
     net = model  # the plain model: saved, and used for val
     if ddp:
         model = torch.nn.parallel.DistributedDataParallel(net, device_ids=[local] if dev.type == "cuda" else None)
+
+    wandb = None
     if main_proc:
-        wandb.login(key=os.environ["WANDB_API_KEY"])
-        wandb.init(project=PROJECT, name=run, id=None if smoke else f"{run}-1", resume="allow",
-                   config={**cfg, "train_photos": len(train_ids), "val_photos": len(val_ids), "gpus": world})
+        if use_wandb:
+            import wandb as _wandb
+            wandb = _wandb
+            if wandb_key:
+                wandb.login(key=wandb_key)
+            wandb.init(project=PROJECT, name=run, id=None if smoke else f"{run}-1", resume="allow",
+                       config={**cfg, "train_photos": len(train_ids), "val_photos": len(val_ids), "gpus": world})
+        else:
+            log("W&B disabled (no WANDB_API_KEY set)", flush=True)
 
     # ---------- val ----------
     mine = list(range(rank, len(val_ids), world))  # this process's share of val photos
@@ -362,7 +502,7 @@ def train(run, cfg, smoke):
             pred = logits.argmax(1)
             conf += torch.bincount(y[valid] * NUM_CLASSES + pred[valid],
                                    minlength=NUM_CLASSES ** 2).view(NUM_CLASSES, NUM_CLASSES)
-            if with_samples and main_proc and k in sample_ids:
+            if with_samples and main_proc and wandb is not None and k in sample_ids:
                 p = pred[0].cpu().numpy().astype(np.uint8)
                 t = np.where(msk == IGNORE, 0, msk)
                 row = np.concatenate([img, pal[t], pal[p]], axis=1)[::img.shape[1] // 384, ::img.shape[1] // 384]
@@ -382,8 +522,6 @@ def train(run, cfg, smoke):
                 **{f"val_iou/{n}": v for n, v in iou.items()}}, samples, conf
 
     # ---------- train ----------
-    ckdir = HERE / "ck" / run
-    ckdir.mkdir(parents=True, exist_ok=True)
     net.train()
     step = start_epoch * steps_per_epoch
     for epoch in range(start_epoch, cfg["epochs"]):
@@ -436,7 +574,8 @@ def train(run, cfg, smoke):
             else:
                 metrics = {k: v for k, v in metrics.items() if not k.startswith("test/")}
                 metrics.update({"val/mIoU": -1.0, "val/loss": float("nan"), "val/pixel_acc": float("nan")})
-        wandb.log({k: v for k, v in metrics.items() if not (final and k.startswith("val/"))}, step=epoch + 1)
+        if wandb is not None:
+            wandb.log({k: v for k, v in metrics.items() if not (final and k.startswith("val/"))}, step=epoch + 1)
         is_best = last_epoch if final else metrics["val/mIoU"] > best_miou
         best_miou = max(best_miou, metrics["val/mIoU"])
         history.append({k: v for k, v in metrics.items() if not k.endswith("/samples")})
@@ -445,26 +584,27 @@ def train(run, cfg, smoke):
               f"acc {metrics['val/pixel_acc']:.4f} ({train_time:.0f}s train, {metrics['time/val_s']:.0f}s val)"
               f"{' *best*' if is_best else ''}", flush=True)
         if is_best:
-            torch.save({"model": net.state_dict(), "epoch": epoch + 1, "val": {k: v for k, v in metrics.items() if not k.endswith("/samples")},
+            torch.save({"model": net.state_dict(), "epoch": epoch + 1,
+                        "val": {k: v for k, v in metrics.items() if not k.endswith("/samples")},
                         "cfg": cfg, "names": names, "confusion": conf.long()}, ckdir / "best.pt")
         torch.save({"model": net.state_dict(), "opt": opt.state_dict(), "scaler": scaler.state_dict(),
                     "epoch": epoch + 1, "best_miou": best_miou, "history": history, "cfg": cfg, "names": names},
                    ckdir / "last.pt")
         with open(ckdir / "history.json", "w") as f:
             json.dump(history, f, indent=1)
-        if not smoke:
+        if use_hf_upload:
             for name in ("best.pt", "last.pt", "history.json"):
                 if (ckdir / name).exists() and (name != "best.pt" or is_best):
                     for attempt in range(3):
                         try:
                             api.upload_file(path_or_fileobj=str(ckdir / name), path_in_repo=f"{run}/{name}",
-                                            repo_id=MODEL_REPO, commit_message=f"{run} epoch {epoch + 1}: {name}")
+                                            repo_id=opts.model_repo, commit_message=f"{run} epoch {epoch + 1}: {name}")
                             break
                         except Exception as e:  # a failed upload must not kill a long run
                             print(f"upload {name} failed ({type(e).__name__}: {str(e)[-200:]}), "
                                   f"try {attempt + 1}/3", flush=True)
                             time.sleep(10)
-            prune_repo(api)
+            prune_repo(api, opts.model_repo)
         if ddp:
             dist.barrier()
     if ddp:
@@ -475,15 +615,17 @@ def train(run, cfg, smoke):
         t = history[-1]
         print("TEST (scored once): mIoU", round(t["test/mIoU"], 4), "acc", round(t["test/pixel_acc"], 4), flush=True)
         print("per-class test IoU:", {k.split("/")[1]: round(v, 3) for k, v in t.items() if k.startswith("test_iou/")})
-        wandb.summary.update({"test/mIoU": t["test/mIoU"], "test/pixel_acc": t["test/pixel_acc"]})
-        wandb.finish()
+        if wandb is not None:
+            wandb.summary.update({"test/mIoU": t["test/mIoU"], "test/pixel_acc": t["test/pixel_acc"]})
+            wandb.finish()
         return
     best = max(history, key=lambda h: h["val/mIoU"])
     print("best epoch", best["epoch"], "val mIoU", round(best["val/mIoU"], 4), flush=True)
     print("per-class val IoU at best:", {k.split("/")[1]: round(v, 3) for k, v in best.items()
                                           if k.startswith("val_iou/")}, flush=True)
-    wandb.summary.update({"best/epoch": best["epoch"], "best/val_mIoU": best["val/mIoU"]})
-    wandb.finish()
+    if wandb is not None:
+        wandb.summary.update({"best/epoch": best["epoch"], "best/val_mIoU": best["val/mIoU"]})
+        wandb.finish()
 
 
 if __name__ == "__main__":

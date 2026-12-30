@@ -103,20 +103,24 @@ with torch.no_grad():
 ```
 
 Class ids, names and colours are in [`classes.csv`](classes.csv). To save visual result sheets to
-`data/results/<run>/`:
+`data/results/<run>/` (downloads `best.pt` automatically if not present locally; no keys needed):
 
 ```bash
-BEST_PT=best.pt python show_results.py B4_hires_wloss_mild 10
+python show_results.py final 10
 ```
 
 ### Training
+
+Runs locally from `data/` and [`split.csv`](split.csv) with no keys needed; checkpoints go to `ck/<run>/`:
 
 ```bash
 python train_seg.py final                # released model: B4, mild weights, train + val
 python train_seg.py B4_hires_wloss_mild  # train split only, scored on val
 ```
 
-Run configs live in `RUNS` at the top of [`train_seg.py`](train_seg.py).
+Run configs live in `RUNS` at the top of [`train_seg.py`](train_seg.py). Optional flags: `--data-dir PATH` for another
+local folder, `--data-repo` / `--model-repo` (with `HF_TOKEN`) for Hugging Face sync, and `--wandb` (or
+`WANDB_API_KEY`) for W&B logging.
 
 ## Data pipeline
 

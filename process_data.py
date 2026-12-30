@@ -1,37 +1,38 @@
-"""Step 1: check the Semantic Drone Dataset, fix a block split, make working sizes, upload privately to HF.
+"""Step 1: check the Semantic Drone Dataset, fix a block split, and write working sizes locally.
 
-Source: Kaggle dataset bulentsiyah/semantic-drone-dataset (TU Graz Semantic Drone Dataset, 400 labelled
-photos, 6000x4000, masks with class ids 0..23 from class_dict_seg.csv). Non-commercial licence; it forbids
-redistributing the data, so the HF copy is PRIVATE storage for the owner and must never be made public.
+Source: TU Graz Semantic Drone Dataset (400 labelled photos, 6000x4000, masks with class ids 0..23
+from class_dict_seg.csv). Non-commercial licence; it forbids redistributing the data, so any HF copy
+must be PRIVATE storage for the owner and must never be made public.
 
 1. Check: every photo has a mask of the same size, mask values are in 0..23; per-photo class pixel counts.
 2. Near-duplicates: thumbnail difference between neighbouring photo numbers vs random pairs.
-3. (Superseded: the block split below leaks; split.csv on HF now comes from make_split.py, by place.)
-   Split by blocks of BLOCK consecutive photo numbers (photos are numbered in flight order, and neighbours
-   show nearly the same scene). Blocks go to train/val/test about 70/15/15. The first seed (0, 1, 2, ...)
-   whose val and test both contain every class present in at least MIN_PHOTOS photos is used.
-4. Working sizes: photos as JPEG (quality 95) and masks as PNG (nearest-neighbour) at 1536x1024 and 3000x2000.
-5. Upload to the private HF dataset quoocnhaan/drone-segmentation: drone_1536.zip, drone_3000.zip,
-   split.csv, class_stats.csv, classes.csv, README.md.
+3. (Superseded: the block split below leaks; split.csv now comes from make_split.py, by place.)
+4. Working sizes: photos as JPEG (quality 95) and masks as PNG (nearest-neighbour) at 1536x1024 and 3000x2000,
+   zipped into drone_1536.zip and drone_3000.zip in --out (default: data/ locally, /kaggle/working on Kaggle).
+5. Optional: pass --data-repo REPO (env DATA_REPO) with HF_TOKEN to upload to a private HF dataset repo.
 
-Runs on Kaggle (dataset + quoocnhaan/helmet-keys attached, internet on).
+Usage: python process_data.py [--input PATH] [--out PATH] [--data-repo REPO]
 """
+import argparse
 import csv
 import os
 import random
+import sys
 import zipfile
 from pathlib import Path
 
 import numpy as np
 from PIL import Image
 
+from train_seg import load_keys
+
 Image.MAX_IMAGE_PIXELS = None
-HF_REPO = "quoocnhaan/drone-segmentation"
 BLOCK = 25
 SIZES = {"1536": (1536, 1024), "3000": (3000, 2000)}
 MIN_PHOTOS = 5
 NC = 24
-OUT = Path("/kaggle/working")
+SCRIPT_DIR = Path(__file__).resolve().parent
+DEFAULT_OUT = Path("/kaggle/working") if Path("/kaggle/working").exists() else SCRIPT_DIR / "data"
 
 CARD = """---
 license: other
@@ -42,7 +43,7 @@ pretty_name: Semantic Drone Dataset (private working copy)
 ---
 
 > **PRIVATE. Never make this repo public or share it.** The licence of the Semantic Drone Dataset forbids
-> distributing the dataset or modified versions. This is the owner's private working copy for training.
+> distributing the dataset or modified versions. This is a private working copy for training.
 
 Source: **Semantic Drone Dataset**, Institute of Computer Graphics and Vision, Graz University of Technology,
 http://dronedataset.icg.tugraz.at . Free for non-commercial use (research, teaching, personal experiments),
@@ -62,15 +63,31 @@ with credit to the dataset. Trained models may be shared; the data may not.
 """
 
 
+def parse_args():
+    argv = [] if sys.argv[1:2] == ["-f"] else sys.argv[1:]
+    p = argparse.ArgumentParser(description="Validate and resize the Semantic Drone Dataset.")
+    p.add_argument("--input", default=os.environ.get("DATA_INPUT"),
+                   help="folder containing the downloaded Semantic Drone Dataset (default: /kaggle/input or .)")
+    p.add_argument("--out", default=str(DEFAULT_OUT), help=f"output directory (default: {DEFAULT_OUT})")
+    p.add_argument("--data-repo", default=os.environ.get("DATA_REPO"),
+                   help="optional private HF dataset repo to upload outputs to (env: DATA_REPO)")
+    return p.parse_args(argv)
+
+
 def main():
-    keys = {}
-    for env in sorted(Path("/kaggle/input").glob("**/keys.env")):
-        for line in env.read_text().splitlines():
-            if "=" in line:
-                k, v = line.split("=", 1)
-                keys[k.strip()] = v.strip()
-    root = next(Path("/kaggle/input").glob("**/semantic_drone_dataset"))
-    class_csv = next(Path("/kaggle/input").glob("**/class_dict_seg.csv"))
+    load_keys()
+    opts = parse_args()
+    search_root = Path(opts.input) if opts.input else (
+        Path("/kaggle/input") if Path("/kaggle/input").exists() else SCRIPT_DIR
+    )
+    out = Path(opts.out)
+    out.mkdir(parents=True, exist_ok=True)
+    root = next(search_root.glob("**/semantic_drone_dataset"), None)
+    if root is None and (search_root / "original_images").is_dir():
+        root = search_root
+    if root is None:
+        raise SystemExit(f"Could not find semantic_drone_dataset under {search_root}; pass --input PATH.")
+    class_csv = next(search_root.glob("**/class_dict_seg.csv"), None) or SCRIPT_DIR / "classes.csv"
     classes = [[c.strip() for c in row] for row in csv.reader(open(class_csv))][1:]
     assert len(classes) == NC, len(classes)
     names = [c[0] for c in classes]
@@ -91,7 +108,7 @@ def main():
         stats[i] = np.bincount(m.ravel(), minlength=NC)[:NC]
         thumbs[i] = np.asarray(img.resize((96, 64), Image.BILINEAR).convert("L"), np.float32)
         for tag, size in SIZES.items():
-            d = OUT / f"drone_{tag}"
+            d = out / f"drone_{tag}"
             (d / "images").mkdir(parents=True, exist_ok=True)
             (d / "masks").mkdir(parents=True, exist_ok=True)
             img.resize(size, Image.LANCZOS).save(d / "images" / f"{i}.jpg", quality=95)
@@ -132,37 +149,40 @@ def main():
     for c in range(NC):
         print(f"{names[c]:16} {present[c]:6} " + " ".join(f"{100 * r[3][c] / r[3].sum():10.3f}" for r in rows))
 
-    with open(OUT / "split.csv", "w", newline="") as f:
+    with open(out / "split.csv", "w", newline="") as f:
         w = csv.writer(f)
         w.writerow(["id", "block", "split"])
         w.writerows((i, int(i) // BLOCK, split[i]) for i in ids)
-    with open(OUT / "class_stats.csv", "w", newline="") as f:
+    with open(out / "class_stats.csv", "w", newline="") as f:
         w = csv.writer(f)
         w.writerow(["id", *names])
         w.writerows([i, *map(int, stats[i])] for i in ids)
-    with open(OUT / "classes.csv", "w", newline="") as f:
+    with open(out / "classes.csv", "w", newline="") as f:
         w = csv.writer(f)
         w.writerow(["id", "name", "r", "g", "b", "ignored"])
         w.writerows([c, *classes[c], int(c in (0, NC - 1))] for c in range(NC))
     for tag in SIZES:
-        with zipfile.ZipFile(OUT / f"drone_{tag}.zip", "w", zipfile.ZIP_STORED) as z:
-            for p in sorted((OUT / f"drone_{tag}").rglob("*")):
+        with zipfile.ZipFile(out / f"drone_{tag}.zip", "w", zipfile.ZIP_STORED) as z:
+            for p in sorted((out / f"drone_{tag}").rglob("*")):
                 if p.is_file():
-                    z.write(p, p.relative_to(OUT).as_posix())
+                    z.write(p, p.relative_to(out).as_posix())
     table = "| split | photos | blocks |\n|---|---|---|\n" + "\n".join(
         f"| {s} | {n} | {', '.join(map(str, b))} |" for s, n, b, _ in rows)
-    (OUT / "README.md").write_text(CARD.replace("{block}", str(BLOCK)).replace("{split_table}", table))
+    (out / "README.md").write_text(CARD.replace("{block}", str(BLOCK)).replace("{split_table}", table))
     print("ALL CHECKS PASSED" if ok else "SOME CHECKS FAILED", flush=True)
     if not ok:
         raise SystemExit(1)
 
-    from huggingface_hub import HfApi
-    api = HfApi(token=keys.get("HF_TOKEN") or os.environ["HF_TOKEN"])
-    api.create_repo(HF_REPO, repo_type="dataset", private=True, exist_ok=True)
-    assert api.dataset_info(HF_REPO).private, "repo must be private"
-    for name in ("README.md", "classes.csv", "split.csv", "class_stats.csv", "drone_1536.zip", "drone_3000.zip"):
-        api.upload_file(path_or_fileobj=str(OUT / name), path_in_repo=name, repo_id=HF_REPO, repo_type="dataset")
-        print("uploaded", name, flush=True)
+    token = os.environ.get("HF_TOKEN")
+    if opts.data_repo and token:
+        from huggingface_hub import HfApi
+        api = HfApi(token=token)
+        api.create_repo(opts.data_repo, repo_type="dataset", private=True, exist_ok=True)
+        assert api.dataset_info(opts.data_repo).private, "repo must be private"
+        for name in ("README.md", "classes.csv", "split.csv", "class_stats.csv", "drone_1536.zip", "drone_3000.zip"):
+            api.upload_file(path_or_fileobj=str(out / name), path_in_repo=name, repo_id=opts.data_repo,
+                            repo_type="dataset")
+            print("uploaded", name, flush=True)
 
 
 if __name__ == "__main__":
