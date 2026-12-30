@@ -46,7 +46,7 @@ labelled `obstacle`.
 |---|---|---|---|---|
 | SegFormer-B2 | 1536x1024 | cross-entropy | 0.612 | - |
 | SegFormer-B4 | 3000x2000 | cross-entropy | 0.636 | - |
-| SegFormer-B4 | 3000x2000 | class-weighted, strong (sqrt, cap 10) | 0.648 | - |
+| SegFormer-B4 | 3000x2000 | class-weighted, strong (sqrt, cap 10) | 0.647 | - |
 | **SegFormer-B4 (UAVSegFormer)** | 3000x2000 | **class-weighted, mild (^0.25, cap 5)** | **0.651** | **0.652** |
 
 Trained on 336 photos (train + val) and tested on 64 held-out photos from separate places (91.2% pixel accuracy;

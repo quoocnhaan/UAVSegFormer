@@ -130,4 +130,4 @@ Tiling is not where the errors are; scoring keeps 1024 / 768.
 true % and predicted %, for 10 val photos evenly spaced over the sorted val ids (not hand-picked). They are not in
 this repo, because they show Semantic Drone Dataset photos, which may not be redistributed.
 
-Histories: `<run>_history.csv` (`final` has test metrics at epoch 40 only); final test: `final_test.json`; tile test: `B4_hires_eval_tiles.json`. Weights: private HF repo `quoocnhaan/drone-segformer`.
+Histories: `<run>_history.csv` (`final` has test metrics at epoch 40 only); final test: `final_test.json`; tile test: `B4_hires_eval_tiles.json`. Weights: [quoocnhaan/UAVSegFormer](https://huggingface.co/quoocnhaan/UAVSegFormer).
